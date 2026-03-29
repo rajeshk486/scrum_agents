@@ -1,0 +1,703 @@
+#!/usr/bin/env python3
+"""
+tools/db.py — Single database interface for all scrum agents.
+No agent writes raw SQL. Everything goes through here.
+Usage: python tools/db.py <command> [args]
+"""
+
+import sqlite3
+import sys
+import os
+import json
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DB_PATH  = os.path.join(BASE_DIR, "state", "scrum.db")
+
+PIPELINE_STATES = [
+    "uploaded", "extracting", "writing", "reviewing",
+    "gap_resolution", "re_reviewing", "escalated",
+    "pending_approval", "approved", "rejected"
+]
+
+SEVERITIES  = ["P0", "P1", "P2", "P3"]
+CATEGORIES  = ["completeness", "functional", "nfr",
+                "dev_readiness", "qa_readiness", "risk"]
+
+
+# ── Connection ────────────────────────────
+
+def get_conn():
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    return conn
+
+
+# ── Bootstrap ─────────────────────────────
+
+def init_db():
+    schema_path = os.path.join(BASE_DIR, "db", "schema.sql")
+    if not os.path.exists(schema_path):
+        print(f"❌ Schema not found: {schema_path}")
+        sys.exit(1)
+    with open(schema_path) as f:
+        schema = f.read()
+    conn = get_conn()
+    conn.executescript(schema)
+    conn.commit()
+    conn.close()
+    print(f"✅ DB initialized: {DB_PATH}")
+
+
+# ── Internal Helpers ──────────────────────
+
+def _log(conn, agent, action, prd_id=None, payload=None, result="success"):
+    conn.execute(
+        """INSERT INTO agent_events
+           (agent, action, prd_id, payload, result)
+           VALUES (?, ?, ?, ?, ?)""",
+        (agent, action, prd_id,
+         json.dumps(payload) if payload else None,
+         result)
+    )
+
+
+def _get_prd(conn, prd_id):
+    row = conn.execute(
+        "SELECT * FROM prd_documents WHERE id=?", (prd_id,)
+    ).fetchone()
+    if not row:
+        print(f"❌ PRD {prd_id} not found")
+        sys.exit(1)
+    return row
+
+
+def _get_pipeline(conn, prd_id):
+    return conn.execute(
+        "SELECT * FROM pipeline_state WHERE prd_id=?", (prd_id,)
+    ).fetchone()
+
+
+def _gap_code(conn, prd_id):
+    count = conn.execute(
+        "SELECT count(*) as c FROM prd_gaps WHERE prd_id=?",
+        (prd_id,)
+    ).fetchone()["c"]
+    return f"GAP-{str(count + 1).zfill(3)}"
+
+
+# ── PRD Registration ──────────────────────
+
+def register_prd(file_name, file_path, submitted_by):
+    """Register a new PRD document and initialize pipeline state."""
+    import hashlib
+    with open(file_path, "rb") as f:
+        checksum = hashlib.sha256(f.read()).hexdigest()
+    file_size = os.path.getsize(file_path)
+    ext = os.path.splitext(file_name)[1].lower().strip(".")
+
+    conn = get_conn()
+
+    # Duplicate check
+    existing = conn.execute(
+        "SELECT id FROM prd_uploads WHERE checksum=?", (checksum,)
+    ).fetchone()
+    if existing:
+        print(f"⚠️  DUPLICATE: already uploaded as id={existing['id']}")
+        conn.close()
+        sys.exit(1)
+
+    # Upload log
+    cur = conn.execute(
+        """INSERT INTO prd_uploads
+           (original_name, stored_path, checksum,
+            file_size_bytes, uploaded_by, status)
+           VALUES (?, ?, ?, ?, ?, 'received')""",
+        (file_name, file_path, checksum, file_size, submitted_by)
+    )
+    upload_id = cur.lastrowid
+
+    # PRD document
+    cur2 = conn.execute(
+        """INSERT INTO prd_documents
+           (upload_id, file_name, file_path, format,
+            submitted_by, status, checksum)
+           VALUES (?, ?, ?, ?, ?, 'draft', ?)""",
+        (upload_id, file_name, file_path,
+         ext, submitted_by, checksum)
+    )
+    prd_id = cur2.lastrowid
+
+    # Pipeline state
+    conn.execute(
+        """INSERT INTO pipeline_state
+           (prd_id, current_state, transitioned_by)
+           VALUES (?, 'uploaded', 'system')""",
+        (prd_id,)
+    )
+
+    _log(conn, "system", "prd_registered", prd_id,
+         {"file": file_name, "by": submitted_by})
+
+    conn.commit()
+    conn.close()
+    print(f"✅ PRD registered | prd_id={prd_id} | {file_name}")
+    return prd_id
+
+
+# ── Pipeline Transitions ──────────────────
+
+def transition(prd_id, new_state, agent, reason=None):
+    """Move PRD to a new pipeline state with guardrail checks."""
+    prd_id = int(prd_id)
+    if new_state not in PIPELINE_STATES:
+        print(f"❌ Invalid state: {new_state}")
+        print(f"   Valid: {PIPELINE_STATES}")
+        sys.exit(1)
+
+    conn = get_conn()
+    pipeline = _get_pipeline(conn, prd_id)
+    if not pipeline:
+        print(f"❌ No pipeline state for PRD {prd_id}")
+        sys.exit(1)
+
+    current = pipeline["current_state"]
+
+    # Guard: cannot approve with open P0/P1
+    if new_state == "approved":
+        critical = conn.execute(
+            """SELECT count(*) as c FROM prd_gaps
+               WHERE prd_id=? AND status='open'
+               AND severity IN ('P0','P1')""",
+            (prd_id,)
+        ).fetchone()["c"]
+        if critical > 0:
+            print(f"🚫 BLOCKED: {critical} open P0/P1 gaps must be resolved")
+            sys.exit(1)
+
+    conn.execute(
+        """UPDATE pipeline_state
+           SET previous_state=current_state,
+               current_state=?,
+               transitioned_by=?,
+               blocking_reason=?,
+               transitioned_at=datetime('now')
+           WHERE prd_id=?""",
+        (new_state, agent, reason, prd_id)
+    )
+    conn.execute(
+        """UPDATE prd_documents
+           SET status=?, updated_at=datetime('now')
+           WHERE id=?""",
+        (new_state, prd_id)
+    )
+
+    _log(conn, agent, f"transition:{current}→{new_state}", prd_id,
+         {"reason": reason})
+
+    conn.commit()
+    conn.close()
+    print(f"✅ PRD {prd_id}: {current} → {new_state}")
+
+
+# ── Sections ──────────────────────────────
+
+def upsert_section(prd_id, section_number,
+                   section_name, content, agent):
+    """Create or update a PRD section."""
+    prd_id         = int(prd_id)
+    section_number = int(section_number)
+    conn           = get_conn()
+    _get_prd(conn, prd_id)
+
+    word_count = len(content.split())
+    existing   = conn.execute(
+        """SELECT id, revision FROM prd_sections
+           WHERE prd_id=? AND section_number=?""",
+        (prd_id, section_number)
+    ).fetchone()
+
+    if existing:
+        new_rev = existing["revision"] + 1
+        conn.execute(
+            """UPDATE prd_sections
+               SET section_name=?, content=?, word_count=?,
+                   status='draft', revision=?,
+                   updated_at=datetime('now')
+               WHERE id=?""",
+            (section_name, content, word_count,
+             new_rev, existing["id"])
+        )
+        print(f"✅ Section {section_number} updated "
+              f"(rev {new_rev}) | {word_count} words")
+    else:
+        conn.execute(
+            """INSERT INTO prd_sections
+               (prd_id, section_number, section_name,
+                content, word_count, status, revision)
+               VALUES (?, ?, ?, ?, ?, 'draft', 1)""",
+            (prd_id, section_number,
+             section_name, content, word_count)
+        )
+        print(f"✅ Section {section_number} created | {word_count} words")
+
+    _log(conn, agent, f"section_upsert:s{section_number}", prd_id)
+    conn.commit()
+    conn.close()
+
+
+def list_sections(prd_id):
+    prd_id = int(prd_id)
+    conn   = get_conn()
+    rows   = conn.execute(
+        """SELECT section_number, section_name,
+                  word_count, status, revision
+           FROM prd_sections WHERE prd_id=?
+           ORDER BY section_number""",
+        (prd_id,)
+    ).fetchall()
+    conn.close()
+    if not rows:
+        print(f"No sections for PRD {prd_id}")
+        return
+    print(f"\n  Sections — PRD {prd_id}")
+    print(f"  {'─'*50}")
+    for r in rows:
+        icon = "✅" if r["status"] == "complete" else \
+               "🚨" if r["status"] == "gap_open" else "📝"
+        print(f"  {icon} S{r['section_number']:02d} "
+              f"{r['section_name']:<30} "
+              f"{r['word_count']:>4}w rev{r['revision']}")
+
+
+# ── Gaps ──────────────────────────────────
+
+def raise_gap(prd_id, section_number,
+              title, description, severity, category):
+    """PR-1 raises a gap against a PRD section."""
+    prd_id         = int(prd_id)
+    section_number = int(section_number)
+
+    if severity not in SEVERITIES:
+        print(f"❌ Invalid severity: {severity}. Use: {SEVERITIES}")
+        sys.exit(1)
+    if category not in CATEGORIES:
+        print(f"❌ Invalid category: {category}. Use: {CATEGORIES}")
+        sys.exit(1)
+
+    conn    = get_conn()
+    section = conn.execute(
+        """SELECT id FROM prd_sections
+           WHERE prd_id=? AND section_number=?""",
+        (prd_id, section_number)
+    ).fetchone()
+    section_id = section["id"] if section else None
+    gap_code   = _gap_code(conn, prd_id)
+
+    conn.execute(
+        """INSERT INTO prd_gaps
+           (prd_id, section_id, gap_code, title,
+            description, severity, category,
+            raised_by, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?,
+                   'prd-reviewer', 'open')""",
+        (prd_id, section_id, gap_code,
+         title, description, severity, category)
+    )
+
+    # Update pipeline gap counts
+    col = f"p{severity[1]}_count"
+    conn.execute(
+        f"UPDATE pipeline_state SET {col}={col}+1 WHERE prd_id=?",
+        (prd_id,)
+    )
+
+    # P0 = immediate escalation
+    if severity == "P0":
+        conn.execute(
+            """UPDATE pipeline_state
+               SET current_state='escalated',
+                   blocking_reason=?,
+                   transitioned_by='prd-reviewer',
+                   transitioned_at=datetime('now')
+               WHERE prd_id=?""",
+            (f"P0: {gap_code} — {title}", prd_id)
+        )
+        print(f"🚨 P0 GAP — PRD {prd_id} ESCALATED")
+
+    _log(conn, "prd-reviewer", f"gap_raised:{gap_code}",
+         prd_id, {"severity": severity, "title": title})
+    conn.commit()
+    conn.close()
+
+    icons = {"P0": "🔴", "P1": "🟠", "P2": "🟡", "P3": "🟢"}
+    print(f"{icons[severity]} {gap_code} [{severity}] {title}")
+
+
+def resolve_gap(gap_code, resolution_notes, resolved_by):
+    conn = get_conn()
+    gap  = conn.execute(
+        "SELECT * FROM prd_gaps WHERE gap_code=?", (gap_code,)
+    ).fetchone()
+    if not gap:
+        print(f"❌ Gap not found: {gap_code}")
+        sys.exit(1)
+
+    conn.execute(
+        """UPDATE prd_gaps
+           SET status='resolved', resolution_notes=?,
+               resolved_by=?, resolved_at=datetime('now')
+           WHERE gap_code=?""",
+        (resolution_notes, resolved_by, gap_code)
+    )
+    col = f"p{gap['severity'][1]}_count"
+    conn.execute(
+        f"UPDATE pipeline_state SET {col}=MAX(0,{col}-1) WHERE prd_id=?",
+        (gap["prd_id"],)
+    )
+    _log(conn, resolved_by, f"gap_resolved:{gap_code}", gap["prd_id"])
+    conn.commit()
+    conn.close()
+    print(f"✅ Gap resolved: {gap_code}")
+
+
+def list_gaps(prd_id, status=None, severity=None):
+    prd_id  = int(prd_id)
+    conn    = get_conn()
+    query   = "SELECT * FROM prd_gaps WHERE prd_id=?"
+    params  = [prd_id]
+    if status:
+        query += " AND status=?"
+        params.append(status)
+    if severity:
+        query += " AND severity=?"
+        params.append(severity)
+    query += " ORDER BY severity, id"
+    rows = conn.execute(query, params).fetchall()
+    conn.close()
+
+    if not rows:
+        print(f"✅ No gaps for PRD {prd_id}")
+        return
+
+    icons  = {"P0": "🔴", "P1": "🟠", "P2": "🟡", "P3": "🟢"}
+    sicons = {"open": "🔓", "resolved": "✅"}
+    print(f"\n  Gaps — PRD {prd_id}")
+    print(f"  {'─'*54}")
+    for r in rows:
+        print(f"  {icons[r['severity']]} {r['gap_code']} "
+              f"[{r['severity']}] {sicons.get(r['status'],'•')} "
+              f"{r['title']}")
+        print(f"     {r['description'][:70]}")
+
+
+# ── Feedback ──────────────────────────────
+
+def add_feedback(gap_code, section_number,
+                 feedback_text, expected, revision_loop=1):
+    conn    = get_conn()
+    gap     = conn.execute(
+        "SELECT * FROM prd_gaps WHERE gap_code=?", (gap_code,)
+    ).fetchone()
+    if not gap:
+        print(f"❌ Gap not found: {gap_code}")
+        sys.exit(1)
+
+    section = conn.execute(
+        """SELECT id FROM prd_sections
+           WHERE prd_id=? AND section_number=?""",
+        (gap["prd_id"], int(section_number))
+    ).fetchone()
+    if not section:
+        print(f"❌ Section {section_number} not found")
+        sys.exit(1)
+
+    conn.execute(
+        """INSERT INTO prd_feedback
+           (prd_id, section_id, gap_id, gap_code,
+            feedback_text, expected, status, revision_loop)
+           VALUES (?, ?, ?, ?, ?, ?, 'open', ?)""",
+        (gap["prd_id"], section["id"], gap["id"],
+         gap_code, feedback_text, expected, int(revision_loop))
+    )
+    conn.execute(
+        """UPDATE prd_sections
+           SET has_open_feedback=1, status='gap_open',
+               updated_at=datetime('now')
+           WHERE id=?""",
+        (section["id"],)
+    )
+    conn.commit()
+    conn.close()
+    print(f"📝 Feedback added: {gap_code} → section {section_number}")
+
+
+def address_feedback(gap_code, notes, addressed_by):
+    conn = get_conn()
+    conn.execute(
+        """UPDATE prd_feedback
+           SET status='addressed', addressed_by=?,
+               addressed_notes=?, addressed_at=datetime('now')
+           WHERE gap_code=?""",
+        (notes, addressed_by, gap_code)
+    )
+    conn.commit()
+    conn.close()
+    print(f"🔧 Feedback addressed: {gap_code}")
+
+
+def verify_feedback(gap_code, verified_by):
+    conn     = get_conn()
+    feedback = conn.execute(
+        "SELECT * FROM prd_feedback WHERE gap_code=?", (gap_code,)
+    ).fetchone()
+    if not feedback:
+        print(f"❌ Feedback not found: {gap_code}")
+        sys.exit(1)
+    if feedback["status"] == "open":
+        print(f"❌ Not yet addressed by PO-1")
+        sys.exit(1)
+
+    conn.execute(
+        """UPDATE prd_feedback
+           SET status='verified', verified_by=?,
+               verified_at=datetime('now')
+           WHERE gap_code=?""",
+        (verified_by, gap_code)
+    )
+
+    remaining = conn.execute(
+        """SELECT count(*) as c FROM prd_feedback
+           WHERE section_id=? AND status='open'""",
+        (feedback["section_id"],)
+    ).fetchone()["c"]
+
+    if remaining == 0:
+        conn.execute(
+            """UPDATE prd_sections
+               SET has_open_feedback=0, status='complete',
+                   updated_at=datetime('now')
+               WHERE id=?""",
+            (feedback["section_id"],)
+        )
+
+    conn.commit()
+    conn.close()
+    print(f"✅ Feedback verified: {gap_code}")
+
+
+def render_section(prd_id, section_number):
+    """Show section content + all feedback inline. PO-1 reads this before revising."""
+    prd_id         = int(prd_id)
+    section_number = int(section_number)
+    conn           = get_conn()
+
+    section = conn.execute(
+        """SELECT * FROM prd_sections
+           WHERE prd_id=? AND section_number=?""",
+        (prd_id, section_number)
+    ).fetchone()
+    if not section:
+        print(f"❌ Section {section_number} not found")
+        sys.exit(1)
+
+    feedbacks = conn.execute(
+        "SELECT * FROM prd_feedback WHERE section_id=? ORDER BY id",
+        (section["id"],)
+    ).fetchall()
+    conn.close()
+
+    sicons = {"open": "⚠️  OPEN", "addressed": "🔧 ADDRESSED",
+              "verified": "✅ VERIFIED"}
+
+    print(f"\n{'═'*60}")
+    print(f"  S{section_number:02d} — {section['section_name']}")
+    print(f"  rev:{section['revision']} | {section['word_count']}w")
+    print(f"{'═'*60}")
+    print(f"\n{section['content'] or '(empty)'}\n")
+
+    if feedbacks:
+        print(f"{'─'*60}")
+        print(f"  FEEDBACK ({len(feedbacks)} items)")
+        print(f"{'─'*60}")
+        for fb in feedbacks:
+            print(f"\n  [{sicons.get(fb['status'],'?')}] {fb['gap_code']}")
+            print(f"  Issue   : {fb['feedback_text']}")
+            if fb["expected"]:
+                print(f"  Expected: {fb['expected']}")
+            if fb["addressed_notes"]:
+                print(f"  Fix     : {fb['addressed_notes']}")
+    print(f"\n{'═'*60}\n")
+
+
+# ── Revision Loops ────────────────────────
+
+def start_revision(prd_id, agent):
+    prd_id   = int(prd_id)
+    conn     = get_conn()
+    pipeline = _get_pipeline(conn, prd_id)
+    cur_loop = pipeline["revision_loop"] if pipeline else 0
+    new_loop = cur_loop + 1
+
+    if new_loop > 3:
+        print(f"🚨 ESCALATION: PRD {prd_id} exceeded 3 revision loops")
+        conn.execute(
+            """UPDATE pipeline_state
+               SET current_state='escalated',
+                   blocking_reason='Exceeded 3 revision loops',
+                   transitioned_by=?
+               WHERE prd_id=?""",
+            (agent, prd_id)
+        )
+        conn.commit()
+        conn.close()
+        sys.exit(1)
+
+    open_gaps = conn.execute(
+        "SELECT count(*) as c FROM prd_gaps WHERE prd_id=? AND status='open'",
+        (prd_id,)
+    ).fetchone()["c"]
+
+    conn.execute(
+        """INSERT INTO prd_revisions
+           (prd_id, loop_number, triggered_by, gaps_open_at_start)
+           VALUES (?, ?, ?, ?)""",
+        (prd_id, new_loop, agent, open_gaps)
+    )
+    conn.execute(
+        """UPDATE pipeline_state
+           SET revision_loop=?, transitioned_by=?
+           WHERE prd_id=?""",
+        (new_loop, agent, prd_id)
+    )
+    conn.commit()
+    conn.close()
+    print(f"🔄 Revision loop {new_loop}/3 | {open_gaps} open gaps")
+
+
+# ── Log Event ─────────────────────────────
+
+def log_event(agent, action, prd_id=None, payload=None):
+    conn = get_conn()
+    _log(conn, agent, action,
+         int(prd_id) if prd_id else None,
+         {"msg": payload} if payload else None)
+    conn.commit()
+    conn.close()
+    print(f"📝 [{agent}] {action}")
+
+
+# ── Dashboard ─────────────────────────────
+
+def dashboard():
+    conn = get_conn()
+    rows = conn.execute(
+        """SELECT d.id, d.file_name, d.format,
+                  p.current_state, p.revision_loop,
+                  p.p0_count, p.p1_count
+           FROM prd_documents d
+           LEFT JOIN pipeline_state p ON d.id=p.prd_id
+           ORDER BY d.id DESC"""
+    ).fetchall()
+    conn.close()
+
+    if not rows:
+        print("\n  No PRDs yet. Drop a file in prd/inbox/\n")
+        return
+
+    icons = {"uploaded": "📥", "writing": "✍️", "reviewing": "🔍",
+             "gap_resolution": "🔧", "escalated": "🚨",
+             "approved": "✅", "rejected": "❌"}
+
+    print(f"\n{'═'*60}")
+    print(f"  PRD Dashboard")
+    print(f"{'═'*60}")
+    for r in rows:
+        state = r["current_state"] or "unknown"
+        icon  = icons.get(state, "❓")
+        p0    = f" 🔴{r['p0_count']}" if r["p0_count"] else ""
+        p1    = f" 🟠{r['p1_count']}" if r["p1_count"] else ""
+        print(f"  [{r['id']:>3}] {icon} {r['file_name'][:35]:<35}"
+              f" loop:{r['revision_loop']}/3{p0}{p1}")
+    print(f"{'═'*60}\n")
+
+
+def prd_status(prd_id):
+    prd_id   = int(prd_id)
+    conn     = get_conn()
+    prd      = _get_prd(conn, prd_id)
+    pipeline = _get_pipeline(conn, prd_id)
+
+    sections = conn.execute(
+        "SELECT count(*) as c FROM prd_sections WHERE prd_id=?",
+        (prd_id,)
+    ).fetchone()["c"]
+
+    open_gaps = conn.execute(
+        """SELECT severity, count(*) as c FROM prd_gaps
+           WHERE prd_id=? AND status='open'
+           GROUP BY severity""",
+        (prd_id,)
+    ).fetchall()
+
+    state = pipeline["current_state"] if pipeline else "unknown"
+    loop  = pipeline["revision_loop"] if pipeline else 0
+    icons = {"uploaded": "📥", "writing": "✍️", "reviewing": "🔍",
+             "gap_resolution": "🔧", "escalated": "🚨",
+             "approved": "✅", "rejected": "❌"}
+
+    print(f"\n{'═'*60}")
+    print(f"  PRD {prd_id}: {prd['file_name']}")
+    print(f"  {icons.get(state,'❓')} {state.upper()}"
+          f"  loop:{loop}/3  sections:{sections}/10")
+    print(f"{'═'*60}")
+
+    gicons = {"P0": "🔴", "P1": "🟠", "P2": "🟡", "P3": "🟢"}
+    if open_gaps:
+        for g in open_gaps:
+            print(f"  {gicons.get(g['severity'],'•')} "
+                  f"{g['severity']}: {g['c']} open")
+    else:
+        print(f"  ✅ No open gaps")
+
+    if pipeline and pipeline["blocking_reason"]:
+        print(f"  🚨 Blocked: {pipeline['blocking_reason']}")
+    print(f"{'═'*60}\n")
+    conn.close()
+
+
+# ── CLI Router ────────────────────────────
+
+COMMANDS = {
+    "init":             (init_db,          ""),
+    "register-prd":     (register_prd,     "<file_name> <file_path> <submitted_by>"),
+    "transition":       (transition,       "<prd_id> <state> <agent> [reason]"),
+    "upsert-section":   (upsert_section,   "<prd_id> <num> <name> <content> <agent>"),
+    "list-sections":    (list_sections,    "<prd_id>"),
+    "raise-gap":        (raise_gap,        "<prd_id> <section_num> <title> <desc> <P0-P3> <category>"),
+    "resolve-gap":      (resolve_gap,      "<gap_code> <notes> <resolved_by>"),
+    "list-gaps":        (list_gaps,        "<prd_id> [status] [severity]"),
+    "add-feedback":     (add_feedback,     "<gap_code> <section_num> <feedback> <expected> [loop]"),
+    "address-feedback": (address_feedback, "<gap_code> <notes> <addressed_by>"),
+    "verify-feedback":  (verify_feedback,  "<gap_code> <verified_by>"),
+    "render-section":   (render_section,   "<prd_id> <section_number>"),
+    "start-revision":   (start_revision,   "<prd_id> <agent>"),
+    "log-event":        (log_event,        "<agent> <action> [prd_id] [payload]"),
+    "dashboard":        (dashboard,        ""),
+    "prd-status":       (prd_status,       "<prd_id>"),
+}
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
+        print("Usage: python tools/db.py <command> [args]\n")
+        print("Commands:")
+        for cmd, (_, usage) in COMMANDS.items():
+            print(f"  {cmd:<20} {usage}")
+        sys.exit(1)
+
+    cmd  = sys.argv[1]
+    args = sys.argv[2:]
+    fn, _ = COMMANDS[cmd]
+    fn(*args)

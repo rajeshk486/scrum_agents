@@ -1,0 +1,63 @@
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+*.key
+credentials.json
+
+# Runtime state & database
+state/
+*.db
+*.db-shm
+*.db-wal
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+*.egg
+.Python
+venv/
+.venv/
+ENV/
+env/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# PRD inbox & working dirs (runtime content, not source)
+prd/inbox/*
+prd/extracted/*
+prd/tech-prd/*
+prd/approved/clean/*
+prd/approved/audit/*
+!prd/inbox/.gitkeep
+!prd/extracted/.gitkeep
+!prd/tech-prd/.gitkeep
+!prd/approved/clean/.gitkeep
+!prd/approved/audit/.gitkeep
+
+# Generated artifacts
+artifacts/api/*
+artifacts/ui/*
+artifacts/qa/*
+!artifacts/api/.gitkeep
+!artifacts/ui/.gitkeep
+!artifacts/qa/.gitkeep
+
+# OS
+.DS_Store
+.DS_Store?
+Thumbs.db
+ehthumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
