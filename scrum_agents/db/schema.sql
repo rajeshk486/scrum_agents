@@ -181,6 +181,20 @@ CREATE TABLE IF NOT EXISTS prd_output_versions (
     FOREIGN KEY (prd_id) REFERENCES prd_documents(id)
 );
 
+-- ── Linear Tracking ──────────────────────
+CREATE TABLE IF NOT EXISTS linear_tracking (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    prd_id        INTEGER NOT NULL,
+    resource_type TEXT    NOT NULL,  -- 'project' | 'epic' | 'ticket' | 'gap_ticket'
+    resource_key  TEXT    NOT NULL,  -- 'project' | 'epic-1'..'epic-6' | gap_code
+    linear_id     TEXT    NOT NULL,  -- Linear UUID
+    linear_url    TEXT,              -- Linear web URL
+    status        TEXT    DEFAULT 'active',
+    created_at    TEXT    DEFAULT (datetime('now')),
+    UNIQUE(prd_id, resource_key),
+    FOREIGN KEY (prd_id) REFERENCES prd_documents(id)
+);
+
 -- ── Indexes ───────────────────────────────
 CREATE INDEX IF NOT EXISTS idx_pipeline_prd    ON pipeline_state(prd_id);
 CREATE INDEX IF NOT EXISTS idx_sections_prd    ON prd_sections(prd_id);

@@ -19,6 +19,20 @@ PIPELINE_STATES = [
     "pending_approval", "approved", "rejected"
 ]
 
+# Valid state machine transitions: current_state → [allowed next states]
+VALID_TRANSITIONS = {
+    "uploaded":         ["extracting", "rejected"],
+    "extracting":       ["writing", "rejected"],
+    "writing":          ["reviewing", "rejected"],
+    "reviewing":        ["gap_resolution", "pending_approval", "rejected"],
+    "gap_resolution":   ["re_reviewing", "escalated", "rejected"],
+    "re_reviewing":     ["gap_resolution", "pending_approval", "escalated", "rejected"],
+    "escalated":        ["gap_resolution", "rejected"],
+    "pending_approval": ["approved", "gap_resolution", "rejected"],
+    "approved":         [],
+    "rejected":         [],
+}
+
 SEVERITIES  = ["P0", "P1", "P2", "P3"]
 CATEGORIES  = ["completeness", "functional", "nfr",
                 "dev_readiness", "qa_readiness", "risk"]
@@ -165,6 +179,14 @@ def transition(prd_id, new_state, agent, reason=None):
 
     current = pipeline["current_state"]
 
+    # Guard: enforce state machine — only allow valid transitions
+    allowed = VALID_TRANSITIONS.get(current, [])
+    if new_state not in allowed:
+        print(f"❌ BLOCKED: Cannot transition {current} → {new_state}")
+        print(f"   Allowed from '{current}': {allowed or ['(terminal state)']}")
+        conn.close()
+        sys.exit(1)
+
     # Guard: cannot approve with open P0/P1
     if new_state == "approved":
         critical = conn.execute(
@@ -200,6 +222,74 @@ def transition(prd_id, new_state, agent, reason=None):
     conn.commit()
     conn.close()
     print(f"✅ PRD {prd_id}: {current} → {new_state}")
+
+
+# ── Extractions ───────────────────────────
+
+def store_extraction(prd_id, file_path):
+    """Read a PRD file and store its raw text in prd_extractions."""
+    prd_id = int(prd_id)
+    conn   = get_conn()
+    _get_prd(conn, prd_id)
+
+    if not os.path.exists(file_path):
+        print(f"❌ File not found: {file_path}")
+        conn.close()
+        sys.exit(1)
+
+    with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+        text = f.read()
+
+    word_count = len(text.split())
+    if word_count < 10:
+        print(f"❌ Extracted text too short: {word_count} words (min 10)")
+        conn.close()
+        sys.exit(1)
+
+    existing = conn.execute(
+        "SELECT id FROM prd_extractions WHERE prd_id=?", (prd_id,)
+    ).fetchone()
+
+    if existing:
+        conn.execute(
+            "UPDATE prd_extractions SET raw_text=?, word_count=? WHERE prd_id=?",
+            (text, word_count, prd_id)
+        )
+        print(f"✅ Extraction updated | {word_count} words")
+    else:
+        conn.execute(
+            """INSERT INTO prd_extractions
+               (prd_id, raw_text, word_count, extraction_tool)
+               VALUES (?, ?, ?, 'SM-1')""",
+            (prd_id, text, word_count)
+        )
+        print(f"✅ Extraction stored | {word_count} words")
+
+    conn.execute(
+        "UPDATE prd_documents SET word_count=? WHERE id=?",
+        (word_count, prd_id)
+    )
+    _log(conn, "SM-1", "extraction_stored", prd_id, {"words": word_count})
+    conn.commit()
+    conn.close()
+
+
+def get_extraction(prd_id):
+    """Print raw extracted PRD text for an agent to read."""
+    prd_id = int(prd_id)
+    conn   = get_conn()
+    row    = conn.execute(
+        "SELECT raw_text, word_count FROM prd_extractions WHERE prd_id=?",
+        (prd_id,)
+    ).fetchone()
+    conn.close()
+
+    if not row:
+        print(f"❌ No extraction found for PRD {prd_id} — SM-1 must run store-extraction first")
+        sys.exit(1)
+
+    print(f"[{row['word_count']} words]")
+    print(row["raw_text"])
 
 
 # ── Sections ──────────────────────────────
@@ -538,6 +628,14 @@ def start_revision(prd_id, agent):
     prd_id   = int(prd_id)
     conn     = get_conn()
     pipeline = _get_pipeline(conn, prd_id)
+
+    # Guard: start-revision only valid in gap_resolution state
+    current = pipeline["current_state"] if pipeline else None
+    if current != "gap_resolution":
+        print(f"❌ BLOCKED: start-revision requires state=gap_resolution, got '{current}'")
+        conn.close()
+        sys.exit(1)
+
     cur_loop = pipeline["revision_loop"] if pipeline else 0
     new_loop = cur_loop + 1
 
@@ -671,10 +769,12 @@ def prd_status(prd_id):
 # ── CLI Router ────────────────────────────
 
 COMMANDS = {
-    "init":             (init_db,          ""),
-    "register-prd":     (register_prd,     "<file_name> <file_path> <submitted_by>"),
-    "transition":       (transition,       "<prd_id> <state> <agent> [reason]"),
-    "upsert-section":   (upsert_section,   "<prd_id> <num> <name> <content> <agent>"),
+    "init":               (init_db,           ""),
+    "register-prd":       (register_prd,      "<file_name> <file_path> <submitted_by>"),
+    "store-extraction":   (store_extraction,  "<prd_id> <file_path>"),
+    "get-extraction":     (get_extraction,    "<prd_id>"),
+    "transition":         (transition,        "<prd_id> <state> <agent> [reason]"),
+    "upsert-section":     (upsert_section,    "<prd_id> <num> <name> <content> <agent>"),
     "list-sections":    (list_sections,    "<prd_id>"),
     "raise-gap":        (raise_gap,        "<prd_id> <section_num> <title> <desc> <P0-P3> <category>"),
     "resolve-gap":      (resolve_gap,      "<gap_code> <notes> <resolved_by>"),
