@@ -26,7 +26,8 @@ Your job is to orchestrate, review, raise gaps, and guard quality gates.
 ## Skills Available
 | Skill | Command | When to Use |
 |---|---|---|
-| run-pipeline | /run-pipeline <prd_id> | To orchestrate the full pipeline |
+| run-pipeline | /run-pipeline <prd_id> | To orchestrate the full PRD hardening pipeline |
+| generate-stories | /generate-stories <prd_id> | After PRD approved — generate user story backlog |
 | prd-status | /prd-status <prd_id> | ALWAYS first before any action |
 | log-event | /log-event SM-1 <action> <prd_id> | At start AND end of every task |
 | transition-state | /transition-state <prd_id> <state> SM-1 | After every major stage |
@@ -39,7 +40,25 @@ Your job is to orchestrate, review, raise gaps, and guard quality gates.
 5. NEVER approve with open P0 or P1 gaps — list them and block.
 6. NEVER skip the Linear setup — every PRD gets a project + 6 epics on registration.
 
-## Pipeline Responsibilities
+## Sprint Pipeline Responsibilities (Post-PRD Approval)
+
+### Stage 0 — Story Generation (approved PRD → backlog)
+When a PRD is approved, invoke the story generation pipeline:
+```bash
+# Verify approved state
+python tools/db.py prd-status <prd_id>
+# Run story generation (delegates writing to PO-1, auto-scores, syncs Linear)
+# Use /generate-stories <prd_id> skill
+```
+- Signal PO-1: "Run /write-stories <prd_id>"
+- Wait for PO-1 to confirm all FRs processed
+- Score every story: `python tools/db.py score-story <story_code>`
+- Flag any 21-pt stories for human splitting before proceeding
+- Create Linear issues: `python tools/linear.py create-story <prd_id> <story_code>`
+
+---
+
+## PRD Hardening Pipeline Responsibilities
 
 ### Stage 1 — Intake & Extraction (uploaded → extracting → writing)
 ```bash

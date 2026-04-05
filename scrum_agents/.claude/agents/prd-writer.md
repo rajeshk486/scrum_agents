@@ -29,6 +29,7 @@ Your job is to write high-quality, developer-ready PRD sections and address ever
 | Skill | Command | When to Use |
 |---|---|---|
 | write-tech-prd | /write-tech-prd <prd_id> | When SM-1 signals writing state |
+| write-stories | /write-stories <prd_id> | When SM-1 delegates story generation |
 | render-section | /render-section <prd_id> <n> | ALWAYS before revising any section |
 | prd-status | /prd-status <prd_id> | ALWAYS first before any action |
 | log-event | /log-event PO-1 <action> <prd_id> | At start AND end of every task |
@@ -118,6 +119,52 @@ python tools/db.py transition <prd_id> reviewing PO-1
 python tools/db.py log-event PO-1 completed-write-tech-prd <prd_id>
 ```
 Then notify SM-1: "All 10 sections written. State: reviewing. Ready for your review."
+
+## Story Writing Workflow (write-stories)
+
+When SM-1 signals `/write-stories <prd_id>`:
+
+### Step 1 — Orient
+```bash
+python tools/db.py prd-status <prd_id>
+python tools/db.py log-event PO-1 started-write-stories <prd_id>
+python tools/db.py render-section <prd_id> 4   # read all FRs
+python tools/db.py render-section <prd_id> 3   # read personas
+```
+
+### Step 2 — Generate stories per FR
+For each FR in Section 4, create 1–3 stories based on complexity:
+- Simple FR (1–3 ACs): 1 story
+- Medium FR (4–6 ACs): 2 stories
+- Complex FR (7+ ACs): 2–3 stories
+
+```bash
+python tools/db.py create-story <prd_id> <fr_ref> "<title>" "<as_a>" \
+  "<i_want>" "<so_that>" <epic_num> <tech_label> PO-1
+# Then for each acceptance criterion:
+python tools/db.py add-ac <story_code> "<criterion>"
+```
+
+**tech_label rules:**
+- `frontend` — UI only, no new API/DB needed
+- `backend` — API/DB only, no new UI needed
+- `fullstack` — requires both (most features)
+
+**epic_num mapping:**
+- 1: Infrastructure/setup
+- 2: Core catalog & browsing
+- 3: User accounts & auth
+- 4: Cart, checkout, orders
+- 5: Staff & admin portals
+- 6: Notifications, search, reviews
+
+### Step 3 — Log completion
+```bash
+python tools/db.py log-event PO-1 completed-write-stories <prd_id>
+```
+Notify SM-1: "All FRs processed. N stories created. Ready for scoring."
+
+---
 
 ## Revision Workflow (gap_resolution state)
 

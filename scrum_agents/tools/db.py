@@ -37,6 +37,24 @@ SEVERITIES  = ["P0", "P1", "P2", "P3"]
 CATEGORIES  = ["completeness", "functional", "nfr",
                 "dev_readiness", "qa_readiness", "risk"]
 
+# Fibonacci sequence for story point mapping
+FIBONACCI = [1, 2, 3, 5, 8, 13, 21]
+
+# Keywords that increase complexity score (used by score_story)
+INTEGRATION_KEYWORDS = [
+    'stripe', 's3', 'cloudfront', 'twilio', 'email', 'sendgrid',
+    'paypal', 'redis', 'elasticsearch', 'clamav', 'aws', 'webhook',
+    'sms', 'cdn', 'oauth', 'jwt'
+]
+AUTH_KEYWORDS = [
+    'auth', 'login', 'jwt', 'token', 'permission', 'role',
+    'mfa', 'encrypt', 'bcrypt', 'password', 'secure', 'pci', 'rbac'
+]
+PAGE_KEYWORDS = ['page', 'route', 'screen', 'view', 'dashboard', 'portal', 'panel']
+DB_KEYWORDS   = ['table', 'schema', 'migration', 'database', 'entity', 'model', 'persist']
+FILE_KEYWORDS = ['pdf', 'file', 'upload', 'download', 'export', 'import', 'image', 'scan']
+ALGO_KEYWORDS = ['calculate', 'algorithm', 'recommend', 'filter', 'search', 'index', 'autocomplete']
+
 
 # ── Connection ────────────────────────────
 
@@ -766,6 +784,320 @@ def prd_status(prd_id):
     conn.close()
 
 
+# ── Story Management ──────────────────────────────────────────────────────────
+
+def _story_code(conn, prd_id: int) -> str:
+    """Generate next sequential story code for a PRD: US-{prd_id}-{seq:03d}"""
+    count = conn.execute(
+        "SELECT count(*) as c FROM user_stories WHERE prd_id=?", (prd_id,)
+    ).fetchone()["c"]
+    return f"US-{prd_id}-{str(count + 1).zfill(3)}"
+
+
+def _map_to_fibonacci(raw: float) -> int:
+    """Map a raw complexity float to the nearest Fibonacci story point value."""
+    thresholds = [(1.5, 1), (2.5, 2), (3.5, 3), (5.5, 5), (9.5, 8), (15.0, 13)]
+    for threshold, points in thresholds:
+        if raw <= threshold:
+            return points
+    return 21  # over 15 raw points → flag for splitting
+
+
+def create_story(prd_id, fr_ref, title, as_a, i_want, so_that,
+                 epic_num, tech_label, created_by):
+    """
+    Create a user story record.
+    Story code is auto-generated as US-{prd_id}-{seq:03d}.
+    Story points start at 0 — run score-story to compute them.
+    """
+    prd_id   = int(prd_id)
+    epic_num = int(epic_num)
+
+    valid_labels = ('frontend', 'backend', 'fullstack')
+    if tech_label not in valid_labels:
+        print(f"❌ Invalid tech_label: {tech_label}. Use: {valid_labels}")
+        sys.exit(1)
+
+    conn = get_conn()
+    _get_prd(conn, prd_id)
+
+    # Idempotency: skip if a story with same title + prd_id already exists
+    existing = conn.execute(
+        "SELECT story_code FROM user_stories WHERE prd_id=? AND title=?",
+        (prd_id, title)
+    ).fetchone()
+    if existing:
+        print(f"⚠️  Story already exists: {existing['story_code']} — skipping")
+        conn.close()
+        return existing['story_code']
+
+    story_code = _story_code(conn, prd_id)
+
+    conn.execute(
+        """INSERT INTO user_stories
+           (prd_id, story_code, fr_ref, title, as_a, i_want, so_that,
+            tech_label, epic_num, created_by, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'backlog')""",
+        (prd_id, story_code, fr_ref, title, as_a,
+         i_want, so_that, tech_label, epic_num, created_by)
+    )
+    _log(conn, created_by, f"story_created:{story_code}", prd_id)
+    conn.commit()
+    conn.close()
+    print(f"✅ Story created: {story_code} | {title[:50]}")
+    return story_code
+
+
+def add_ac(story_code, criterion, order_num=None):
+    """Add an acceptance criterion to a user story."""
+    conn = get_conn()
+    story = conn.execute(
+        "SELECT id, prd_id FROM user_stories WHERE story_code=?", (story_code,)
+    ).fetchone()
+    if not story:
+        print(f"❌ Story not found: {story_code}")
+        sys.exit(1)
+
+    # Auto-increment order_num if not provided
+    if order_num is None:
+        max_order = conn.execute(
+            "SELECT COALESCE(MAX(order_num), 0) as m FROM story_acceptance_criteria WHERE story_code=?",
+            (story_code,)
+        ).fetchone()["m"]
+        order_num = max_order + 1
+
+    conn.execute(
+        """INSERT INTO story_acceptance_criteria
+           (story_id, story_code, criterion, order_num)
+           VALUES (?, ?, ?, ?)""",
+        (story["id"], story_code, criterion, int(order_num))
+    )
+    conn.commit()
+    conn.close()
+    print(f"✅ AC added to {story_code}: {criterion[:60]}")
+
+
+def score_story(story_code):
+    """
+    Auto-score a story's complexity and assign Fibonacci story points.
+
+    Scoring heuristic (additive):
+      +0.5 per acceptance criterion
+      +1.0 if external integrations referenced (Stripe, S3, email, etc.)
+      +1.0 if auth/security keywords present
+      +1.0 if new page/route/dashboard
+      +1.0 if new DB entity/schema change
+      +0.5 if file operations (upload/download/PDF)
+      +0.5 if complex algorithms (search, recommendations, calculations)
+
+    If raw score > 15 (maps to 21 pts), story is flagged for human splitting.
+    """
+    conn = get_conn()
+    story = conn.execute(
+        "SELECT * FROM user_stories WHERE story_code=?", (story_code,)
+    ).fetchone()
+    if not story:
+        print(f"❌ Story not found: {story_code}")
+        sys.exit(1)
+
+    acs = conn.execute(
+        "SELECT criterion FROM story_acceptance_criteria WHERE story_code=? ORDER BY order_num",
+        (story_code,)
+    ).fetchall()
+
+    # Build full text corpus for keyword scanning
+    text = " ".join([
+        story["title"] or "",
+        story["as_a"] or "",
+        story["i_want"] or "",
+        story["so_that"] or "",
+        " ".join(ac["criterion"] for ac in acs),
+    ]).lower()
+
+    raw = 0.0
+
+    # AC count: each AC adds 0.5
+    raw += len(acs) * 0.5
+
+    # Integration complexity
+    if any(kw in text for kw in INTEGRATION_KEYWORDS):
+        raw += 1.0
+
+    # Auth/security complexity
+    if any(kw in text for kw in AUTH_KEYWORDS):
+        raw += 1.0
+
+    # New page/screen
+    if any(kw in text for kw in PAGE_KEYWORDS):
+        raw += 1.0
+
+    # DB schema work
+    if any(kw in text for kw in DB_KEYWORDS):
+        raw += 1.0
+
+    # File operations
+    if any(kw in text for kw in FILE_KEYWORDS):
+        raw += 0.5
+
+    # Complex algorithms
+    if any(kw in text for kw in ALGO_KEYWORDS):
+        raw += 0.5
+
+    points = _map_to_fibonacci(raw)
+    needs_split = points == 21
+
+    conn.execute(
+        """UPDATE user_stories
+           SET raw_complexity=?, story_points=?, updated_at=datetime('now')
+           WHERE story_code=?""",
+        (raw, points, story_code)
+    )
+    _log(conn, "SM-1", f"story_scored:{story_code}",
+         story["prd_id"], {"raw": raw, "points": points})
+    conn.commit()
+    conn.close()
+
+    flag = " ⚠️  NEEDS SPLITTING — assign to human" if needs_split else ""
+    print(f"✅ {story_code} | raw={raw:.1f} → {points}pts{flag}")
+    return points
+
+
+def update_story_status(story_code, status, agent):
+    """Update a user story's status."""
+    valid = ('backlog', 'sprint_planned', 'in_progress', 'in_review',
+             'qa_testing', 'bug_raised', 'signed_off', 'done')
+    if status not in valid:
+        print(f"❌ Invalid status: {status}. Valid: {valid}")
+        sys.exit(1)
+
+    conn = get_conn()
+    story = conn.execute(
+        "SELECT id, prd_id FROM user_stories WHERE story_code=?", (story_code,)
+    ).fetchone()
+    if not story:
+        print(f"❌ Story not found: {story_code}")
+        sys.exit(1)
+
+    conn.execute(
+        """UPDATE user_stories
+           SET status=?, updated_at=datetime('now')
+           WHERE story_code=?""",
+        (status, story_code)
+    )
+    _log(conn, agent, f"story_status:{story_code}→{status}", story["prd_id"])
+    conn.commit()
+    conn.close()
+    print(f"✅ {story_code} → {status}")
+
+
+def list_stories(prd_id, status=None):
+    """List user stories for a PRD, optionally filtered by status."""
+    prd_id = int(prd_id)
+    conn   = get_conn()
+    query  = "SELECT * FROM user_stories WHERE prd_id=?"
+    params = [prd_id]
+    if status:
+        query += " AND status=?"
+        params.append(status)
+    query += " ORDER BY story_code"
+    rows = conn.execute(query, params).fetchall()
+    conn.close()
+
+    if not rows:
+        print(f"No stories for PRD {prd_id}" + (f" [{status}]" if status else ""))
+        return
+
+    icons = {
+        "backlog": "📋", "sprint_planned": "📅", "in_progress": "🔨",
+        "in_review": "👀", "qa_testing": "🧪", "bug_raised": "🐛",
+        "signed_off": "✅", "done": "✔️"
+    }
+    tech_icons = {"frontend": "🎨", "backend": "⚙️", "fullstack": "🔷"}
+
+    print(f"\n{'═'*70}")
+    print(f"  Stories — PRD {prd_id}" + (f" [{status}]" if status else ""))
+    print(f"{'═'*70}")
+    for r in rows:
+        icon = icons.get(r["status"], "•")
+        tech = tech_icons.get(r["tech_label"], "•")
+        pts  = f"{r['story_points']}pt" if r["story_points"] else " 0pt"
+        print(f"  {icon} {r['story_code']} {tech} [{pts:>4}] "
+              f"[EPIC-{r['epic_num']}] {r['fr_ref'] or '     '} "
+              f"{r['title'][:40]}")
+    print(f"{'═'*70}\n")
+
+
+def story_detail(story_code):
+    """Show full detail of a single user story including all ACs."""
+    conn  = get_conn()
+    story = conn.execute(
+        "SELECT * FROM user_stories WHERE story_code=?", (story_code,)
+    ).fetchone()
+    if not story:
+        print(f"❌ Story not found: {story_code}")
+        sys.exit(1)
+
+    acs = conn.execute(
+        "SELECT criterion, order_num FROM story_acceptance_criteria "
+        "WHERE story_code=? ORDER BY order_num",
+        (story_code,)
+    ).fetchall()
+    conn.close()
+
+    print(f"\n{'═'*60}")
+    print(f"  {story_code} — {story['title']}")
+    print(f"  {story['story_points']}pts | {story['tech_label']} | "
+          f"EPIC-{story['epic_num']} | {story['fr_ref'] or 'N/A'} | {story['status']}")
+    print(f"{'═'*60}")
+    print(f"\n  As a     : {story['as_a']}")
+    print(f"  I want   : {story['i_want']}")
+    print(f"  So that  : {story['so_that']}")
+    if acs:
+        print(f"\n  Acceptance Criteria:")
+        for ac in acs:
+            print(f"    AC-{ac['order_num']}: {ac['criterion']}")
+    if story["linear_url"]:
+        print(f"\n  Linear: {story['linear_url']}")
+    print(f"{'═'*60}\n")
+
+
+def stories_dashboard(prd_id):
+    """Show backlog summary: total stories, points, breakdown by status and tech."""
+    prd_id = int(prd_id)
+    conn   = get_conn()
+
+    total = conn.execute(
+        "SELECT count(*) as c, COALESCE(SUM(story_points),0) as pts "
+        "FROM user_stories WHERE prd_id=?", (prd_id,)
+    ).fetchone()
+
+    by_status = conn.execute(
+        """SELECT status, count(*) as c, COALESCE(SUM(story_points),0) as pts
+           FROM user_stories WHERE prd_id=?
+           GROUP BY status ORDER BY status""", (prd_id,)
+    ).fetchall()
+
+    by_tech = conn.execute(
+        """SELECT tech_label, count(*) as c, COALESCE(SUM(story_points),0) as pts
+           FROM user_stories WHERE prd_id=?
+           GROUP BY tech_label""", (prd_id,)
+    ).fetchall()
+
+    conn.close()
+
+    print(f"\n{'═'*50}")
+    print(f"  Backlog Dashboard — PRD {prd_id}")
+    print(f"  Total: {total['c']} stories | {total['pts']} points")
+    print(f"{'═'*50}")
+    print(f"  By Status:")
+    for r in by_status:
+        print(f"    {r['status']:<16} {r['c']:>3} stories  {r['pts']:>4} pts")
+    print(f"  By Tech:")
+    for r in by_tech:
+        print(f"    {r['tech_label']:<12} {r['c']:>3} stories  {r['pts']:>4} pts")
+    print(f"{'═'*50}\n")
+
+
 # ── CLI Router ────────────────────────────
 
 COMMANDS = {
@@ -784,9 +1116,16 @@ COMMANDS = {
     "verify-feedback":  (verify_feedback,  "<gap_code> <verified_by>"),
     "render-section":   (render_section,   "<prd_id> <section_number>"),
     "start-revision":   (start_revision,   "<prd_id> <agent>"),
-    "log-event":        (log_event,        "<agent> <action> [prd_id] [payload]"),
-    "dashboard":        (dashboard,        ""),
-    "prd-status":       (prd_status,       "<prd_id>"),
+    "log-event":          (log_event,           "<agent> <action> [prd_id] [payload]"),
+    "dashboard":          (dashboard,           ""),
+    "prd-status":         (prd_status,          "<prd_id>"),
+    "create-story":       (create_story,        "<prd_id> <fr_ref> <title> <as_a> <i_want> <so_that> <epic_num> <tech_label> <agent>"),
+    "add-ac":             (add_ac,              "<story_code> <criterion> [order_num]"),
+    "score-story":        (score_story,         "<story_code>"),
+    "update-story-status":(update_story_status, "<story_code> <status> <agent>"),
+    "list-stories":       (list_stories,        "<prd_id> [status]"),
+    "story-detail":       (story_detail,        "<story_code>"),
+    "stories-dashboard":  (stories_dashboard,   "<prd_id>"),
 }
 
 if __name__ == "__main__":

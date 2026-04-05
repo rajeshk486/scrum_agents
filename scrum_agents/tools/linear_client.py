@@ -382,3 +382,157 @@ class LinearClient:
             "input": {"stateId": state_id}
         })
         return data.get("issueUpdate", {}).get("success", False)
+
+    # ── Labels ────────────────────────────────────────────────────────────────
+
+    def get_team_labels(self) -> dict[str, str]:
+        """
+        Fetch all labels accessible in the workspace (no team filter).
+        Returns dict of lowercase(label_name) → linear_id.
+        Case-insensitive so 'Bug' and 'bug' resolve to the same ID.
+        Fetches up to 250 labels to cover workspace + team-scoped labels.
+        """
+        query = "{ issueLabels(first: 250) { nodes { id name color } } }"
+        data  = self._graphql(query)
+        return {
+            node["name"].lower(): node["id"]
+            for node in data.get("issueLabels", {}).get("nodes", [])
+        }
+
+    def get_or_create_label(self, name: str, color: str, description: str = "") -> str:
+        """
+        Idempotently create a Linear label. Returns the label's UUID.
+        If a label with this name already exists for the team, returns its ID.
+        """
+        existing = self.get_team_labels()
+        if name in existing:
+            return existing[name]
+
+        team_id = self.get_team_uuid()
+        mutation = """
+        mutation($input: IssueLabelCreateInput!) {
+            issueLabelCreate(input: $input) {
+                success
+                issueLabel { id name color }
+            }
+        }
+        """
+        data = self._graphql(mutation, {
+            "input": {
+                "name": name,
+                "color": color,
+                "teamId": team_id,
+                "description": description,
+            }
+        })
+        result = data.get("issueLabelCreate", {})
+        if not result.get("success"):
+            raise LinearError(f"issueLabelCreate failed for label '{name}'")
+        return result["issueLabel"]["id"]
+
+    def setup_sprint_labels(self) -> dict[str, str]:
+        """
+        Create all standard sprint pipeline labels idempotently.
+        Returns dict of label_name → linear_id.
+
+        Labels created:
+          Issue type:  story, bug, task, blocker, epic
+          Tech:        frontend, backend, fullstack, qa
+          Priority:    P0-blocker, P1-critical, P2-normal, P3-nice-to-have
+        """
+        label_defs = [
+            # (name, hex_color, description)
+            ("story",           "#0ea5e9", "User story — As a... I want... So that..."),
+            ("bug",             "#ef4444", "Defect raised by QA-1"),
+            ("task",            "#6b7280", "Sub-task under a story (UI or API work)"),
+            ("blocker",         "#1f2937", "Blocking progress — requires immediate attention"),
+            ("epic",            "#8b5cf6", "Top-level feature group"),
+            ("frontend",        "#f59e0b", "UI-1 work — React/Next.js"),
+            ("backend",         "#10b981", "BE-1 work — FastAPI/Python/SQLite"),
+            ("fullstack",       "#06b6d4", "Requires both UI-1 and BE-1"),
+            ("qa",              "#ec4899", "QA-1 work — Playwright"),
+            ("P0-blocker",      "#dc2626", "Critical — blocks release"),
+            ("P1-critical",     "#ea580c", "Must fix before dev starts"),
+            ("P2-normal",       "#ca8a04", "Should fix, can parallelize"),
+            ("P3-nice-to-have", "#16a34a", "Nice to have — low priority"),
+        ]
+
+        result = {}
+        for name, color, desc in label_defs:
+            label_id = self.get_or_create_label(name, color, desc)
+            result[name] = label_id
+            print(f"[linear] ✓ Label: {name} ({label_id[:8]}...)")
+
+        return result
+
+    # ── Story Issues ──────────────────────────────────────────────────────────
+
+    def create_story_issue(
+        self,
+        project_id: str,
+        parent_epic_id: str,
+        story_code: str,
+        title: str,
+        description: str,
+        label_ids: list[str],
+        story_points: int,
+    ) -> dict:
+        """
+        Create a Linear issue representing a user story.
+
+        The issue is created as a child of the appropriate Epic issue,
+        tagged with type (story) + tech (frontend/backend/fullstack) labels,
+        and set to Backlog status.
+
+        Returns: { 'id': str, 'url': str }
+        """
+        team_id = self.get_team_uuid()
+
+        # Use Backlog state if available, fall back to Todo
+        states = self.get_workflow_states()
+        state_id = states.get("Backlog") or states.get("Todo")
+        if not state_id:
+            raise LinearError("No 'Backlog' or 'Todo' workflow state found")
+
+        mutation = """
+        mutation($input: IssueCreateInput!) {
+            issueCreate(input: $input) {
+                success
+                issue { id title url }
+            }
+        }
+        """
+        data = self._graphql(mutation, {
+            "input": {
+                "title": f"[{story_code}] {title}",
+                "description": description,
+                "teamId": team_id,
+                "projectId": project_id,
+                "parentId": parent_epic_id,
+                "stateId": state_id,
+                "labelIds": label_ids,
+                "estimate": story_points,  # Linear story points field
+            }
+        })
+
+        result = data.get("issueCreate", {})
+        if not result.get("success"):
+            raise LinearError(f"issueCreate for story '{story_code}' returned success=false")
+
+        issue = result["issue"]
+        return {"id": issue["id"], "url": issue.get("url", "")}
+
+    def update_story_labels(self, issue_id: str, label_ids: list[str]) -> bool:
+        """Replace all labels on an issue with the provided label_ids list."""
+        mutation = """
+        mutation($id: String!, $input: IssueUpdateInput!) {
+            issueUpdate(id: $id, input: $input) {
+                success
+            }
+        }
+        """
+        data = self._graphql(mutation, {
+            "id": issue_id,
+            "input": {"labelIds": label_ids}
+        })
+        return data.get("issueUpdate", {}).get("success", False)
